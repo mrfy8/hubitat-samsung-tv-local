@@ -29,6 +29,13 @@ d.	setChannel no longer goes to live TV first.
 e.	A TV that was off when it was added sets itself up when it first answers, and can be
 	turned on before that (its MAC address is looked up from its IP address).
 
+CHANGES IN 3.1.1
+a.	volumeUp and volumeDown read the volume, set it one higher or lower and check it. A single
+	press of the TV's volume key was sometimes missed. Quick repeats add up.
+b.	The connection stays open 0.3 s after a key (was 0.1 s), so the TV has time to take it.
+c.	A new volume asked for while the last one is still being set changes the target, instead of
+	starting a second run beside it.
+
 Not possible locally: picture mode, sound mode, and reading which channel is on. The channel
 attribute is the last channel sent from here.
 =========================================================================================*/
@@ -36,7 +43,7 @@ import groovy.json.JsonOutput
 import groovy.json.JsonSlurper
 import groovy.transform.Field
 
-def version() { return "local-3.1.0" }
+def version() { return "local-3.1.1" }
 
 //	App ids by name, for appOpenByName.
 @Field static final Map APP_IDS = [
@@ -64,6 +71,7 @@ def version() { return "local-3.1.0" }
 @Field static final String NO_TOKEN = "12345678"
 @Field static final Integer BURST_MAX = 60
 @Field static final Integer QUEUE_MAX = 60
+@Field static final Integer WS_LINGER = 300
 
 metadata {
 	definition (name: "Samsung TV Remote Local v3",
@@ -193,7 +201,7 @@ def installed() {
 def initialize() {
 	unschedule()
 	resetConnection()
-	["powerTarget", "powerSentFor", "powerSentAt", "powerPresses", "volTarget", "muteTarget", "appWanted"].each { state.remove(it) }
+	["powerTarget", "powerSentFor", "powerSentAt", "powerPresses", "volTarget", "volNudge", "muteTarget", "appWanted"].each { state.remove(it) }
 	//	left over from v2
 	["wsPayloads", "wsGap", "wsHold", "nextDelay", "currentFunction", "expectedClose",
 	 "volumeTarget", "volumeAttempt", "lastKnownVolume"].each { state.remove(it) }
@@ -567,6 +575,7 @@ def itemFailed(String reason, Boolean retry = true) {
 		logDebug("${reason}, trying again")
 	} else {
 		state.keyQueue = []
+		state.remove("volTarget")
 		logWarn("${item.key ?: 'message'} not sent: ${reason}")
 	}
 }
@@ -597,7 +606,7 @@ def wsFlush() {
 			}
 		}
 	}
-	pauseExecution(100)
+	pauseExecution(WS_LINGER)
 	interfaces.webSocket.close()
 	setAttr("wsStatus", "closed")
 	if (item.done) { runInMillis(600, item.done.toString()) }
@@ -617,6 +626,7 @@ def resetConnection() {
 	unschedule("wsTimeout")
 	unschedule("sendNext")
 	state.remove("current")
+	state.remove("volTarget")
 	state.keyQueue = []
 	state.waitUntil = 0
 	try { interfaces.webSocket.close() } catch (err) { }
@@ -720,14 +730,21 @@ def setLevel(level, duration = null) { setVolume(level) }
 
 def setVolume(volume) {
 	Integer target = Math.max(0, Math.min(100, new BigDecimal(volume.toString()).intValue()))
+	Boolean moving = volumeMoving()
+	state.remove("volNudge")
 	state.volTarget = target
 	state.volTries = 0
-	state.remove("volBefore")
 	logInfo("setting volume to ${target}")
+	//	already on its way to another volume: the check that follows picks up the new target
+	if (moving) { return }
+	state.remove("volBefore")
 	volumeVerify()
 }
 
+Boolean volumeMoving() { return state.volTarget != null && now() - (state.volAt ?: 0) < 10000 }
+
 def volumeVerify() {
+	state.volAt = now()
 	upnpSend("GetVolume", "<Channel>Master</Channel>", "parseGetVolume", [forSet: true])
 }
 
@@ -776,11 +793,36 @@ def volumeStep(Integer current) {
 
 def parseSetVolume(resp, data) { runInMillis(500, "volumeVerify") }
 
-def volumeUp() { volumeKey("VOLUP") }
-def volumeDown() { volumeKey("VOLDOWN") }
-def volumeKey(String key) {
-	state.remove("volTarget")
-	queueItems([[key: key, done: "getVolumeState"]])
+def volumeUp() { volumeNudge(1) }
+def volumeDown() { volumeNudge(-1) }
+
+//	One step, made with setVolume so that it is checked. Presses that come in while the volume is
+//	being read or set are added together.
+def volumeNudge(Integer by) {
+	if (volumeMoving()) {
+		setVolume((state.volTarget as Integer) + by)
+		return
+	}
+	Boolean reading = state.volNudge != null && now() - (state.volNudgeAt ?: 0) < 6000
+	state.volNudge = (reading ? (state.volNudge as Integer) : 0) + by
+	if (reading) { return }
+	state.volNudgeAt = now()
+	upnpSend("GetVolume", "<Channel>Master</Channel>", "parseNudge")
+}
+
+def parseNudge(resp, data) {
+	if (state.volNudge == null) { return }
+	Integer by = state.volNudge as Integer
+	state.remove("volNudge")
+	if (by == 0) { return }
+	String text = upnpValue(resp, "CurrentVolume")
+	if (text == null || !text.isInteger() || device.currentValue("mute") == "muted") {
+		//	the volume cannot be read, or the sound is muted (the TV's own volume key also unmutes)
+		queueItems([[key: (by > 0) ? "VOLUP" : "VOLDOWN", count: Math.min(Math.abs(by), BURST_MAX),
+					 done: "getVolumeState"]])
+		return
+	}
+	setVolume(text.toInteger() + by)
 }
 
 def mute() { startMute("muted") }
