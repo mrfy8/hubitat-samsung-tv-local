@@ -36,6 +36,13 @@ b.	The connection stays open 0.3 s after a key (was 0.1 s), so the TV has time t
 c.	A new volume asked for while the last one is still being set changes the target, instead of
 	starting a second run beside it.
 
+CHANGES IN 3.1.2
+a.	setChannel sends the whole number and ENTER over one connection (about 1 s, was 3 s). The gap
+	between the digits is a preference.
+b.	duckOn and duckOff: mutes the TV while a voice satellite listens, and puts the sound back.
+	Sent by Jarvis's device control. A TV that is off or already muted is left alone, the mute
+	attribute does not change, and the sound comes back by itself after 20 s.
+
 Not possible locally: picture mode, sound mode, and reading which channel is on. The channel
 attribute is the last channel sent from here.
 =========================================================================================*/
@@ -43,7 +50,7 @@ import groovy.json.JsonOutput
 import groovy.json.JsonSlurper
 import groovy.transform.Field
 
-def version() { return "local-3.1.1" }
+def version() { return "local-3.1.2" }
 
 //	App ids by name, for appOpenByName.
 @Field static final Map APP_IDS = [
@@ -72,6 +79,7 @@ def version() { return "local-3.1.1" }
 @Field static final Integer BURST_MAX = 60
 @Field static final Integer QUEUE_MAX = 60
 @Field static final Integer WS_LINGER = 300
+@Field static final Integer DUCK_MAX = 20
 
 metadata {
 	definition (name: "Samsung TV Remote Local v3",
@@ -132,6 +140,8 @@ metadata {
 		command "fastForward"
 		//	Volume
 		command "getVolumeState"
+		command "duckOn"
+		command "duckOff"
 		//	Apps
 		command "appOpenByName", [[name: "App name*", type: "STRING"]]
 		command "appClose"
@@ -173,6 +183,8 @@ metadata {
 			input ("menuDelay", "enum",
 				   title: "Delay after GUIDE / SOURCE before ENTER (ms)",
 				   options: ["1500", "2000", "2500", "3000", "4000"], defaultValue: "2500")
+			input ("digitGap", "enum", title: "Gap between channel digits (ms)",
+				   options: ["150", "200", "250", "350", "500"], defaultValue: "250")
 			input ("volStepGap", "enum", title: "Gap between volume steps (ms)",
 				   options: ["80", "100", "150", "200", "300"], defaultValue: "100")
 			input ("upnpPort", "text", title: "UPnP RenderingControl port", defaultValue: "9197")
@@ -315,6 +327,7 @@ def onPollParse(resp, data) {
 	setUpIfNew(dev)
 	applyPower(power)
 	if (power == "on") {
+		duckOverdue()
 		getVolumeState()
 		checkApp()
 	}
@@ -346,7 +359,10 @@ def setSwitch(String value) {
 }
 
 def on() { startPower("on") }
-def off() { startPower("off") }
+def off() {
+	duckOff()
+	startPower("off")
+}
 
 def startPower(String target) {
 	if (!deviceIp) { logWarn("no IP address set"); return }
@@ -507,12 +523,14 @@ def setVariable(valueString) { sendEvent(name: "variable", value: valueString) }
 // =========================================================================
 //	An item is a Map:
 //		key    key name without KEY_           cmd    Click (default)
+//		keys   several key names, sent in one connection
 //		hold   ms between Press and Release    count  repeats inside one connection
 //		raw    a whole message to send         chan   remote (default) or frameArt
 //		delay  ms to wait before the next one  done   method to run after it is sent
 
 Integer defaultKeyDelay() { return (keyDelay ?: "400").toInteger() }
 Integer menuDelayMs() { return (menuDelay ?: "2500").toInteger() }
+Integer digitGapMs() { return (digitGap ?: "250").toInteger() }
 Integer volGapMs() { return (volStepGap ?: "100").toInteger() }
 
 def queueItems(List items, Boolean front = false) {
@@ -576,7 +594,7 @@ def itemFailed(String reason, Boolean retry = true) {
 	} else {
 		state.keyQueue = []
 		state.remove("volTarget")
-		logWarn("${item.key ?: 'message'} not sent: ${reason}")
+		logWarn("${item.key ?: (item.keys ? item.keys.join(' ') : 'message')} not sent: ${reason}")
 	}
 }
 
@@ -592,6 +610,11 @@ def wsFlush() {
 	state.remove("current")
 	if (item.raw) {
 		interfaces.webSocket.sendMessage(item.raw.toString())
+	} else if (item.keys) {
+		(item.keys as List).eachWithIndex { k, i ->
+			if (i > 0) { pauseExecution(digitGapMs()) }
+			interfaces.webSocket.sendMessage(keyPayload("KEY_" + k, "Click"))
+		}
 	} else if (item.key) {
 		String key = "KEY_" + item.key.toString().toUpperCase()
 		if (item.hold) {
@@ -825,8 +848,87 @@ def parseNudge(resp, data) {
 	setVolume(text.toInteger() + by)
 }
 
-def mute() { startMute("muted") }
-def unmute() { startMute("unmuted") }
+//	A mute or unmute that was asked for replaces the one made for listening.
+def mute() { forgetDuck(); startMute("muted") }
+def unmute() { forgetDuck(); startMute("unmuted") }
+
+//	----- muted while a voice satellite listens -----
+//	state.ducked: "wanted" (the TV's own mute is being read), "on" (muted by duckOn) or
+//	"restoring" (the sound is being put back). Nothing here touches the mute attribute.
+def duckOn() {
+	if (device.currentValue("switch") != "on" && state.ducked == null) { return }
+	state.duckAt = now()
+	runIn(DUCK_MAX, "duckOff")
+	if (state.ducked == "wanted" || state.ducked == "on") { return }
+	if (state.ducked == "restoring") {
+		//	it was not muted before, so there is nothing to read
+		state.ducked = "on"
+		duckSend(1, "duckSent")
+		return
+	}
+	state.ducked = "wanted"
+	upnpSend("GetMute", "<Channel>Master</Channel>", "parseDuck")
+}
+
+def parseDuck(resp, data) {
+	if (state.ducked != "wanted") { return }
+	String text = upnpValue(resp, "CurrentMute")
+	if (text != "0" && !"false".equalsIgnoreCase(text)) {
+		//	muted already, or it does not answer
+		forgetDuck()
+		return
+	}
+	state.ducked = "on"
+	duckSend(1, "duckSent")
+}
+
+def duckSend(Integer mute, String callback) {
+	upnpSend("SetMute", "<Channel>Master</Channel><DesiredMute>${mute}</DesiredMute>", callback)
+}
+
+def duckSent(resp, data) { }
+
+def duckOff() {
+	unschedule("duckOff")
+	if (state.ducked == null) { return }
+	if (state.ducked == "wanted") { forgetDuck(); return }
+	state.ducked = "restoring"
+	state.duckAt = now()
+	state.duckTries = 1
+	duckSend(0, "duckRestored")
+}
+
+def duckRestored(resp, data) { if (state.ducked == "restoring") { runInMillis(400, "duckVerify") } }
+
+def duckVerify() {
+	if (state.ducked == "restoring") { upnpSend("GetMute", "<Channel>Master</Channel>", "parseDuckVerify") }
+}
+
+def parseDuckVerify(resp, data) {
+	if (state.ducked != "restoring") { return }
+	String text = upnpValue(resp, "CurrentMute")
+	if (text == "0" || "false".equalsIgnoreCase(text)) {
+		forgetDuck()
+	} else if ((state.duckTries ?: 0) < 3) {
+		state.duckTries = (state.duckTries ?: 0) + 1
+		duckSend(0, "duckRestored")
+	} else {
+		//	turned off meanwhile, or not answering: onPoll tries again
+		logDebug("sound not put back yet")
+	}
+}
+
+def forgetDuck() {
+	unschedule("duckOff")
+	state.remove("ducked")
+	state.remove("duckAt")
+	state.remove("duckTries")
+}
+
+//	Anything left muted (the hub restarted, or the TV was turned off meanwhile) gets its sound back.
+def duckOverdue() {
+	if (state.ducked != null && now() - (state.duckAt ?: 0) > (DUCK_MAX + 5) * 1000L) { duckOff() }
+}
 
 def startMute(String target) {
 	state.muteTarget = target
@@ -841,6 +943,7 @@ def muteVerify() {
 }
 
 def parseGetMute(resp, data) {
+	if (!data?.forSet && state.ducked != null) { return }
 	String text = upnpValue(resp, "CurrentMute")
 	if (text == null) {
 		if (data?.forSet) {
@@ -877,12 +980,12 @@ def setChannel(channel) {
 		logWarn("setChannel: ${channel} is not a channel number")
 		return
 	}
-	List items = []
-	digits.each { items << [key: it.toString(), delay: 200] }
-	items << [key: "ENTER", delay: 500, done: "channelSent"]
+	List keys = []
+	digits.each { keys << it.toString() }
+	keys << "ENTER"
 	state.channelWanted = digits
 	state.remove("appWanted")
-	queueItems(items)
+	queueItems([[keys: keys, delay: 500, done: "channelSent"]])
 	logInfo("setting channel ${digits}")
 }
 
