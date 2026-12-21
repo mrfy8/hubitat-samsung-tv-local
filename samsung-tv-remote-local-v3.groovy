@@ -19,7 +19,15 @@ f.	One missed poll no longer reads as "off". on() and off() no longer block the 
 g.	setVolume tries the TV's own SetVolume first and remembers if the TV ignores it, then
 	steps in batches until on target. v2 refused any change of more than 30.
 h.	launchApp confirms the app is really on screen before reporting it.
-i.	setChannel goes to live TV first, because number keys do nothing inside an app.
+i.	setChannel just sends the number: the TV leaves an app by itself when it gets one.
+
+CHANGES IN 3.1.0, from testing on the QA85QN90D
+a.	on(): Wake-on-LAN only brings a sleeping TV back to standby. POWER is now sent as well.
+b.	Apps are opened by their number id first. The TV accepts the long ids without opening them.
+c.	A key sent within 0.4 s of the one before could wait until the next command. Fixed.
+d.	setChannel no longer goes to live TV first.
+e.	A TV that was off when it was added sets itself up when it first answers, and can be
+	turned on before that (its MAC address is looked up from its IP address).
 
 Not possible locally: picture mode, sound mode, and reading which channel is on. The channel
 attribute is the last channel sent from here.
@@ -28,7 +36,7 @@ import groovy.json.JsonOutput
 import groovy.json.JsonSlurper
 import groovy.transform.Field
 
-def version() { return "local-3.0.0" }
+def version() { return "local-3.1.0" }
 
 //	App ids by name, for appOpenByName.
 @Field static final Map APP_IDS = [
@@ -43,14 +51,15 @@ def version() { return "local-3.0.0" }
 	"browser": "org.tizen.browser",
 	"tv guide": "org.tizen.epg"]
 
-//	Second id to try when the TV does not know the first one.
+//	Number ids for the same apps. These are tried first.
 @Field static final Map APP_ALT = [
 	"org.tizen.netflix-app": "3201907018807",
 	"org.tizen.primevideo": "3201910019365",
 	"MCmYXNxgcu.DisneyPlus": "3201901017640",
 	"9Ur5IzDKqV.TizenYouTube": "111299001912",
 	"rJeHak5zRg.Spotify": "3201606009684",
-	"HEPsqFNie0.tvplusstandalone": "3201710015067"]
+	"HEPsqFNie0.tvplusstandalone": "3201710015067",
+	"org.tizen.browser": "3202010022079"]
 
 @Field static final String NO_TOKEN = "12345678"
 @Field static final Integer BURST_MAX = 60
@@ -149,9 +158,8 @@ metadata {
 				   options: ["ART_MODE", "Ambient", "none"], defaultValue: "none")
 			input ("liveTvRoute", "enum", title: "How to get to live TV",
 				   options: ["GUIDE", "SOURCE"], defaultValue: "GUIDE")
-			input ("channelLiveFirst", "bool",
-				   title: "setChannel goes to live TV first (about 4 seconds slower, works from any app)",
-				   defaultValue: true)
+			input ("wolMac", "text", title: "TV's Wi-Fi MAC address (only if it cannot be found by itself)",
+				   defaultValue: "")
 			input ("keyDelay", "enum", title: "Delay between keys in a sequence (ms)",
 				   options: ["200", "300", "400", "600", "800"], defaultValue: "400")
 			input ("menuDelay", "enum",
@@ -185,7 +193,7 @@ def installed() {
 def initialize() {
 	unschedule()
 	resetConnection()
-	["powerTarget", "powerSentFor", "powerSentAt", "volTarget", "muteTarget", "appWanted"].each { state.remove(it) }
+	["powerTarget", "powerSentFor", "powerSentAt", "powerPresses", "volTarget", "muteTarget", "appWanted"].each { state.remove(it) }
 	//	left over from v2
 	["wsPayloads", "wsGap", "wsHold", "nextDelay", "currentFunction", "expectedClose",
 	 "volumeTarget", "volumeAttempt", "lastKnownVolume"].each { state.remove(it) }
@@ -229,19 +237,24 @@ def configure() {
 def configureParse(resp, data) {
 	Map dev = readDevice(resp)
 	if (dev == null) {
-		logWarn("configure: no answer from ${deviceIp}. Turn the TV on, check the IP, then run Configure.")
+		logWarn("no answer from ${deviceIp}. It will be set up when the TV is next turned on.")
 		return
 	}
+	setUp(dev)
+	applyPower(powerOf(dev))
+}
+
+def setUp(Map dev) {
 	String mac = (dev.wifiMac ?: "").toString()
 	if (mac) {
-		String wolMac = mac.replaceAll("[^0-9A-Fa-f]", "").toUpperCase()
+		String plainMac = mac.replaceAll("[^0-9A-Fa-f]", "").toUpperCase()
 		updateDataValue("deviceMac", mac)
-		updateDataValue("alternateWolMac", wolMac)
-		if (device.deviceNetworkId != wolMac) {
+		updateDataValue("alternateWolMac", plainMac)
+		if (device.deviceNetworkId != plainMac) {
 			try {
-				device.setDeviceNetworkId(wolMac)
+				device.setDeviceNetworkId(plainMac)
 			} catch (err) {
-				logWarn("configure: another device already uses network id ${wolMac}")
+				logWarn("another device already uses network id ${plainMac}")
 			}
 		}
 	}
@@ -254,7 +267,6 @@ def configureParse(resp, data) {
 	updateDataValue("uuid", duid.startsWith("uuid:") ? duid.substring(5) : duid)
 	logInfo("configured: ${getDataValue('modelName')}, year ${getDataValue('modelYear')}, " +
 			"token ${getDataValue('tokenSupport')}, frame ${getDataValue('frameTv')}")
-	applyPower(powerOf(dev))
 }
 
 
@@ -284,8 +296,15 @@ def onPoll() {
 	asynchttpGet("onPollParse", [uri: "http://${deviceIp}:8001/api/v2/", timeout: 5])
 }
 
+//	A TV that was off when it was added has not been set up yet.
+def setUpIfNew(Map dev) {
+	if (dev != null && getDataValue("tokenSupport") == null) { setUp(dev) }
+}
+
 def onPollParse(resp, data) {
-	String power = powerOf(readDevice(resp))
+	Map dev = readDevice(resp)
+	String power = powerOf(dev)
+	setUpIfNew(dev)
 	applyPower(power)
 	if (power == "on") {
 		getVolumeState()
@@ -325,18 +344,23 @@ def startPower(String target) {
 	if (!deviceIp) { logWarn("no IP address set"); return }
 	logInfo("turning ${target}")
 	state.powerTarget = target
+	state.powerPresses = 0
+	//	first thing, as a sleeping TV takes seconds to answer. It does nothing to one that is awake.
+	if (target == "on" && device.currentValue("switch") != "on") { sendWol() }
 	readPowerThen("powerStart", 1)
 }
 
 def readPowerThen(String callback, Integer n) {
-	asynchttpGet(callback, [uri: "http://${deviceIp}:8001/api/v2/", timeout: 3], [n: n])
+	asynchttpGet(callback, [uri: "http://${deviceIp}:8001/api/v2/", timeout: 2], [n: n])
 }
 
 //	Reads the real state first: POWER is a toggle, so it is only sent when it is needed.
 def powerStart(resp, data) {
 	String target = state.powerTarget
 	if (target == null) { return }
-	String power = powerOf(readDevice(resp))
+	Map dev = readDevice(resp)
+	setUpIfNew(dev)
+	String power = powerOf(dev)
 	if (powerMoving()) {
 		//	POWER was pressed moments ago and the TV has not finished: watch it, do not press again
 		runInMillis(1000, "powerCheck", [data: [n: 1]])
@@ -349,7 +373,7 @@ def powerStart(resp, data) {
 	}
 	if (power == "miss") {
 		if (target == "on") {
-			sendWol()
+			logDebug("asleep, waiting for it to wake")
 		} else if ((data?.n ?: 1) < 2) {
 			readPowerThen("powerStart", 2)
 			return
@@ -362,12 +386,13 @@ def powerStart(resp, data) {
 	} else {
 		pressPower(target)
 	}
-	runInMillis(1500, "powerCheck", [data: [n: 1]])
+	runInMillis(1000, "powerCheck", [data: [n: 1]])
 }
 
 def pressPower(String target) {
 	state.powerSentFor = target
 	state.powerSentAt = now()
+	state.powerPresses = (state.powerPresses ?: 0) + 1
 	//	keys still waiting are dropped. A Frame needs a long press to really go off.
 	state.keyQueue = []
 	if (target == "off" && getDataValue("frameTv") == "true") {
@@ -388,7 +413,9 @@ def powerCheckParse(resp, data) {
 	String target = state.powerTarget
 	if (target == null) { return }
 	Integer n = (data?.n ?: 1) as Integer
-	String power = powerOf(readDevice(resp))
+	Map dev = readDevice(resp)
+	setUpIfNew(dev)
+	String power = powerOf(dev)
 	//	the last press was for the opposite ("off", then "on" straight away): let it finish first
 	Boolean opposite = state.powerSentFor != null && state.powerSentFor != target
 	if (opposite && powerMoving()) {
@@ -400,13 +427,14 @@ def powerCheckParse(resp, data) {
 		state.remove("powerTarget")
 		return
 	}
-	//	Wake-on-LAN is harmless to a TV that is already on, so it is safe to repeat. POWER is not.
-	if (opposite && power != "miss") {
-		pressPower(target)
-	} else if (target == "on" && (n == 2 || n == 5)) {
+	if (power != "miss") {
+		//	it answers but is not there yet: a TV woken by Wake-on-LAN sits in standby until POWER
+		if (!powerMoving() && (state.powerPresses ?: 0) < 2) { pressPower(target) }
+	} else if (target == "on") {
+		//	harmless to a TV that is already on. A TV just turned off leaves the Wi-Fi for a while.
 		sendWol()
 	}
-	if (n >= 12) {
+	if (n >= 18) {
 		state.remove("powerTarget")
 		logWarn("the TV did not turn ${target}")
 		runIn(1, "onPoll")
@@ -416,13 +444,17 @@ def powerCheckParse(resp, data) {
 }
 
 def sendWol() {
-	String wolMac = getDataValue("alternateWolMac")
-	if (!wolMac) {
-		logWarn("no MAC address known. Run Configure while the TV is on.")
+	String mac = getDataValue("alternateWolMac") ?: wolMac
+	if (!mac) {
+		try { mac = getMACFromIP(deviceIp) } catch (err) { logDebug("MAC address lookup failed") }
+	}
+	mac = (mac ?: "").replaceAll("[^0-9A-Fa-f]", "").toUpperCase()
+	if (mac.length() != 12) {
+		logWarn("the TV's MAC address is not known. Enter it in Preferences, or turn the TV on once.")
 		return
 	}
-	String cmd = "FFFFFFFFFFFF" + (wolMac * 16)
-	["255.255.255.255:7", "255.255.255.255:9"].each { dest ->
+	String cmd = "FFFFFFFFFFFF" + (mac * 16)
+	["255.255.255.255:7", "255.255.255.255:9", "${deviceIp}:9".toString()].each { dest ->
 		sendHubCommand(new hubitat.device.HubAction(
 			cmd,
 			hubitat.device.Protocol.LAN,
@@ -483,8 +515,8 @@ def queueItems(List items, Boolean front = false) {
 	}
 	state.keyQueue = front ? (items + queue) : (queue + items)
 	if (state.current != null && now() - (state.currentAt ?: 0) < 45000) { return }
-	if ((state.waitUntil ?: 0) > now()) { return }
-	runInMillis(10, "sendNext")
+	//	always scheduled here: after the last item nothing else is waiting to send this one
+	runInMillis(Math.max(10L, (state.waitUntil ?: 0) - now()), "sendNext")
 }
 
 def sendNext() {
@@ -803,7 +835,7 @@ def setChannel(channel) {
 		logWarn("setChannel: ${channel} is not a channel number")
 		return
 	}
-	List items = (channelLiveFirst == false) ? [] : liveItems(liveTvRoute ?: "GUIDE")
+	List items = []
 	digits.each { items << [key: it.toString(), delay: 200] }
 	items << [key: "ENTER", delay: 500, done: "channelSent"]
 	state.channelWanted = digits
@@ -895,11 +927,10 @@ def launchApp(app) {
 		queueItems([[key: "GUIDE", done: "guideShown"]])
 		return
 	}
-	List ids = [appId]
-	if (APP_ALT[appId]) { ids << APP_ALT[appId] }
+	List ids = APP_ALT[appId] ? [APP_ALT[appId], appId] : [appId]
 	//	start with the id that worked last time
 	String known = state.appWorks ? state.appWorks[appId] : null
-	if (known && known != appId) { ids = [known, appId] }
+	if (known) { ids = [known] + (ids - known) }
 	state.appWanted = appId
 	postApp(appId, ids, 0)
 }
@@ -919,7 +950,7 @@ def launchParse(resp, data) {
 	if (state.appWanted != data.appId) { return }		// something else was asked for since
 	Integer n = data.n as Integer
 	if (!resp.hasError() && resp.status == 200) {
-		runInMillis(700, "readApp", [data: [appId: data.appId, id: data.ids[n], n: 1]])
+		runInMillis(700, "readApp", [data: [appId: data.appId, ids: data.ids, idn: n, n: 1]])
 	} else if (n + 1 < data.ids.size()) {
 		postApp(data.appId, data.ids, n + 1)
 	} else {
@@ -928,14 +959,14 @@ def launchParse(resp, data) {
 		queueItems([[raw: JsonOutput.toJson([method: "ms.channel.emit",
 			params: [event: "ed.apps.launch", to: "host",
 					 data: [action_type: "NATIVE_LAUNCH", appId: data.appId]]])]])
-		runInMillis(2000, "readApp", [data: [appId: data.appId, id: data.appId, n: 1]])
+		runInMillis(2000, "readApp", [data: [appId: data.appId, ids: [data.appId], idn: 0, n: 1]])
 	}
 }
 
 def readApp(data) {
 	if (state.appWanted != data.appId) { return }
 	asynchttpGet("readAppParse",
-		[uri: "http://${deviceIp}:8001/api/v2/applications/${data.id}", timeout: 4], data)
+		[uri: "http://${deviceIp}:8001/api/v2/applications/${data.ids[data.idn as Integer]}", timeout: 4], data)
 }
 
 //	true or false when the TV says whether the app is on screen, null when it does not say.
@@ -951,15 +982,20 @@ def appVisible(resp) {
 
 def readAppParse(resp, data) {
 	if (state.appWanted != data.appId) { return }
+	Integer idn = data.idn as Integer
+	Integer n = data.n as Integer
 	if (appVisible(resp) == true) {
+		String id = data.ids[idn]
 		state.remove("appWanted")
 		Map works = state.appWorks ?: [:]
-		works[data.appId] = data.id
+		works[data.appId] = id
 		state.appWorks = works
 		String shown = shownName(data.appId)
-		setMedia([appId: data.id, appName: shown, channelName: shown])
-	} else if ((data.n as Integer) < 8) {
-		runInMillis(1000, "readApp", [data: [appId: data.appId, id: data.id, n: (data.n as Integer) + 1]])
+		setMedia([appId: id, appName: shown, channelName: shown])
+	} else if (n < 7) {
+		runInMillis(1000, "readApp", [data: [appId: data.appId, ids: data.ids, idn: idn, n: n + 1]])
+	} else if (idn + 1 < data.ids.size()) {
+		postApp(data.appId, data.ids, idn + 1)
 	} else {
 		state.remove("appWanted")
 		logWarn("${shownName(data.appId)} did not open. Is it installed on this TV?")
